@@ -1,3 +1,5 @@
+import {createSongProxy,boundedBody,ProxyError} from './secure-song-proxy.mjs';
+import {Readable} from 'node:stream';
 import {createGpuSystem} from './gpu-beta/gpu-system.mjs';
 import {createGpuPolicyStore} from './gpu-policy-store.mjs';
 import {createGpuCapabilities} from './higgsfield-gpu-capabilities.mjs';
@@ -715,47 +717,6 @@ async function youtubeAnalyze(req, res) {
 
 // --- provider proxy (song maker) --------------------------------------
 
-function providerHeaders(target, key) {
-  const host = target.host;
-  if (host.endsWith('apiframe.ai')) return { 'x-api-key': key };
-  return { authorization: `Bearer ${key}` };
-}
-
-async function songProxyRoute(req, res) {
-  const body = await readJson(req);
-  let target;
-  try {
-    target = new URL(String(body.url || ''));
-  } catch {
-    return fail(res, 400, 'url tidak valid');
-  }
-  if (!/^https?:$/.test(target.protocol)) return fail(res, 400, 'hanya http(s)');
-  const method = String(body.method || 'GET').toUpperCase();
-  const headers = { accept: 'application/json', 'content-type': 'application/json', 'user-agent': UA };
-  if (body.apiKey) Object.assign(headers, providerHeaders(target, String(body.apiKey)));
-  const upstream = await fetch(target, {
-    method,
-    headers,
-    body: method === 'GET' || method === 'HEAD' ? undefined : JSON.stringify(body.body ?? {}),
-  });
-  const text = await upstream.text();
-  res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(text);
-}
-
-async function kieV1Route(req, res, url) {
-  const key = req.headers['x-api-key'] || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  const raw = req.method === 'POST' ? await readBody(req) : null;
-  const headers = { 'content-type': req.headers['content-type'] || 'application/json', accept: 'application/json', 'user-agent': UA };
-  if (key) headers.authorization = `Bearer ${key}`;
-  const upstream = await fetch('https://api.kie.ai' + url.pathname.replace(/^\/bangalimin\/api/, '/api') + url.search, {
-    method: req.method,
-    headers,
-    body: raw && raw.length ? raw : undefined,
-  });
-  pipeUpstream(res, upstream);
-}
-
 // --- Gemini-backed voice work -----------------------------------------
 
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
@@ -1404,10 +1365,10 @@ const mcpIssuer=process.env.MCP_TEST_ISSUER||'https://studio.bangalimin.com';
 const mcpResource=mcpIssuer+'/bangalimin/api/mcp';
 const mcpClient='https://chatgpt.com/oauth/client.json',mcpRedirect='https://chatgpt.com/connector_platform_oauth_redirect';
 const voiceOutput=createVoiceOutput({origin:mcpIssuer});
-let oauthHttp=null,mcpHttp=null,songHttp=null;
+let oauthHttp=null,mcpHttp=null,songHttp=null,songService=null;
 try {
   const mcpLicense=createLicenseOAuth({getStore:()=>store});
-  try{const songService=createSongService({dataDir:DATA});songHttp=createSongHttp({service:songService,resolveSession:mcpLicense.resolveSession,readJson,json,issuer:mcpIssuer})}catch{console.error('Song Maker MCP initialization failed')}
+  try{songService=createSongService({dataDir:DATA});songHttp=createSongHttp({service:songService,resolveSession:mcpLicense.resolveSession,readJson,json,issuer:mcpIssuer})}catch{console.error('Song Maker MCP initialization failed')}
   const mcpGrants=createGrantStore({filename:path.join(DATA,'mcp-grants-bangalimin.sqlite'),resource:mcpResource,clientId:mcpClient,redirectUri:mcpRedirect,isActive:mcpLicense.isActive});
   oauthHttp=createOAuthHttp({store:mcpGrants,issuer:mcpIssuer,resource:mcpResource,clientId:mcpClient,redirectUri:mcpRedirect,resolveSession:mcpLicense.resolveSession});
   const mcpHandlers={...(songHttp?.handlers||{}),...createMergeAudio({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),...createSpeechHandlers({audioHandlers:createAudioHandlers({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),providerSpeech,readJson,json}),...createAudioHandlers({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),...createMetadataHandlers({readJson,json}),...createFeatureHandlers({port:PORT,readJson,json,sunoInfo}),'/api/river-generate':generateRiverLyrics,'/api/river-lyrics':polishRiverLyrics,'/api/youtube-analyze':youtubeAnalyze,'/api/mcp/vo-tts':async(req,res)=>{if(!sharedAllowance(req,res))return;await voTtsRoute(req,res)},'/api/vo-gen-status':(_req,res)=>json(res,200,{configured:Boolean(String(readSharedKeys().gemini||CFG.geminiKey||'').trim())})};
@@ -1423,6 +1384,19 @@ try {
   void createGpuSystem({dataDir:DATA,connection,readJson,policyStore:gpuPolicyStore,resolveLicense:req=>{const acc=accessOf(req);if(!acc.ok||acc.status!=='license')return null;const row=licenseForSession(req,acc.body);return row?{id:row.id,active:true,tier:row.tier}:null}}).then(value=>{gpuSystem=value}).catch(()=>console.error('GPU beta initialization failed.'));
 } catch { console.error('Higgsfield account setup unavailable.'); }
 const tierHttp=createTierHttp({isAdmin:adminOk,getLicenses:()=>store.licenses,readJson,json,save:()=>{clearTimeout(saveTimer);fs.mkdirSync(DATA,{recursive:true});const tmp=STORE+'.tier-'+crypto.randomBytes(8).toString('hex');try{fs.writeFileSync(tmp,JSON.stringify(store,null,1),{mode:0o600,flag:'wx'});fs.renameSync(tmp,STORE)}finally{try{fs.unlinkSync(tmp)}catch{}}}});
+let secureSongProxy=null;
+try { secureSongProxy=createSongProxy({dataDir:DATA,principal:req=>{const access=req.access;if(!access?.ok)return null;const row=access.status==='license'?licenseForSession(req,access.body):trialFor(access.body);return row?.id?access.status+':'+row.id:null}}); }
+catch { console.error('Secure song proxy initialization failed; song proxy disabled.'); }
+async function safeKieV1(req,res,url){
+ if(!secureSongProxy)return fail(res,503,'Proxy lagu belum tersedia.');
+ if(!['GET','POST'].includes(req.method))return fail(res,405,'Metode tidak didukung.');
+ let data={};try{if(req.method==='POST'){const raw=await boundedBody(req);data=raw.length?JSON.parse(raw.toString('utf8')):{}}}catch(error){return fail(res,error instanceof ProxyError?error.status:400,error instanceof ProxyError?error.message:'Isi permintaan tidak valid.')}
+ const key=req.headers['x-api-key']||String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+ const raw=Buffer.from(JSON.stringify({url:'https://api.kie.ai'+url.pathname.replace(/^\/bangalimin\/api/,'/api')+url.search,method:req.method,apiKey:key,body:data}));
+ const proxyReq=Readable.from([raw]);proxyReq.headers={'content-length':String(raw.length)};proxyReq.access=req.access;
+ return secureSongProxy(proxyReq,res);
+}
+const callbackRates=new Map();
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const route = url.pathname.replace(/^\/bangalimin/, '') || '/';
@@ -1434,6 +1408,14 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/bangalimin/api/mcp/') || url.pathname === '/.well-known/oauth-authorization-server') { if (!oauthHttp) return fail(res,503,'MCP belum tersedia'); if (await oauthHttp(req,res)) return; }
     if (songHttp && await songHttp.page(req,res,url)) return;
     if ((req.method === 'GET' || req.method === 'HEAD') && route === '/api/public/mcp-voice') return voiceOutput.handle(req,res,url);
+    if (route === '/api/public/song-callback') {
+      if(req.method!=='POST')return fail(res,405,'Metode tidak didukung.');
+      const token=url.searchParams.get('token');if(!/^[A-Za-z0-9_-]{32}$/.test(token||''))return fail(res,404,'Tugas callback tidak ditemukan.');
+      const ip=req.socket.remoteAddress||'unknown',now=Date.now(),entry=callbackRates.get(ip);if(entry&&now-entry.start<60000){if(++entry.count>300)return fail(res,429,'Terlalu banyak callback.')}else{callbackRates.set(ip,{start:now,count:1});if(callbackRates.size>1000)for(const [key,value] of callbackRates)if(now-value.start>=60000)callbackRates.delete(key)}
+      let payload;try{payload=JSON.parse((await boundedBody(req)).toString('utf8'))}catch(e){return fail(res,e instanceof ProxyError?e.status:400,'Callback tidak valid.')}
+      const accepted=Boolean(secureSongProxy?.callback(token,payload)||songService?.callback(token,payload));
+      return accepted?json(res,200,{ok:true}):fail(res,404,'Tugas callback tidak ditemukan.');
+    }
     if (req.method === 'POST' && route === '/api/public/access') return await accessRoute(req, res);
     if (route === '/api/admin/license-tier') return await tierHttp(req,res);
     if (route === '/api/admin/provider-keys') return await adminProviderKeys(req,res);
@@ -1444,8 +1426,8 @@ const server = http.createServer(async (req, res) => {
     if (route === '/api/public/quran') return await quranRoute(req, res, url);
     if (route === '/api/public/song-download') return await downloadRoute(req, res, url);
     if (route === '/api/public/suno-media') return await sunoMediaRoute(req, res, url);
-    if (route.startsWith('/api/v1/')) return await kieV1Route(req, res, url);
-    if (req.method === 'POST' && route === '/api/song-proxy') return await gate(songProxyRoute)(req, res);
+    if (route.startsWith('/api/v1/')) return await gate((req,res)=>safeKieV1(req,res,url))(req,res);
+    if (req.method === 'POST' && route === '/api/song-proxy') return await gate((req,res)=>secureSongProxy?secureSongProxy(req,res):fail(res,503,'Proxy lagu belum tersedia.'))(req, res);
     if (req.method === 'POST' && route === '/api/transcribe') return await gate(transcribeRoute)(req, res);
     if (req.method === 'POST' && route === '/api/river-lyrics') return await gate(polishRiverLyrics)(req, res);
     if (req.method === 'POST' && route === '/api/provider-speech') return await gate((req, res) => providerSpeech(req, res, url))(req, res);
