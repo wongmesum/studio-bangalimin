@@ -11,6 +11,7 @@ import {createAudioHandlers} from './audio-handlers.mjs';
 import {createSpeechHandlers} from './speech-handlers.mjs';
 import {createMergeAudio} from './merge-audio.mjs';
 import {createSongService} from './song-service.mjs';
+import {createCoverStorage} from './song-cover-storage.mjs';
 import {createSongHttp} from './song-http.mjs';
 import {createMetadataHandlers} from './metadata-handlers.mjs';
 import {createVoiceOutput} from './voice-output.mjs';
@@ -1366,9 +1367,10 @@ const mcpResource=mcpIssuer+'/bangalimin/api/mcp';
 const mcpClient='https://chatgpt.com/oauth/client.json',mcpRedirect='https://chatgpt.com/connector_platform_oauth_redirect';
 const voiceOutput=createVoiceOutput({origin:mcpIssuer});
 let oauthHttp=null,mcpHttp=null,songHttp=null,songService=null;
+const coverStorage=createCoverStorage({dataDir:DATA});
 try {
   const mcpLicense=createLicenseOAuth({getStore:()=>store});
-  try{songService=createSongService({dataDir:DATA});songHttp=createSongHttp({service:songService,resolveSession:mcpLicense.resolveSession,readJson,json,issuer:mcpIssuer})}catch{console.error('Song Maker MCP initialization failed')}
+  try{songService=createSongService({dataDir:DATA});songHttp=createSongHttp({service:songService,resolveSession:mcpLicense.resolveSession,readJson,json,issuer:mcpIssuer,coverStorage})}catch{console.error('Song Maker MCP initialization failed')}
   const mcpGrants=createGrantStore({filename:path.join(DATA,'mcp-grants-bangalimin.sqlite'),resource:mcpResource,clientId:mcpClient,redirectUri:mcpRedirect,isActive:mcpLicense.isActive});
   oauthHttp=createOAuthHttp({store:mcpGrants,issuer:mcpIssuer,resource:mcpResource,clientId:mcpClient,redirectUri:mcpRedirect,resolveSession:mcpLicense.resolveSession});
   const mcpHandlers={...(songHttp?.handlers||{}),...createMergeAudio({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),...createSpeechHandlers({audioHandlers:createAudioHandlers({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),providerSpeech,readJson,json}),...createAudioHandlers({socketPath:process.env.MCP_AUDIO_SOCKET||path.join(DATA,'mcp-audio/audio.sock'),readJson,json}),...createMetadataHandlers({readJson,json}),...createFeatureHandlers({port:PORT,readJson,json,sunoInfo}),'/api/river-generate':generateRiverLyrics,'/api/river-lyrics':polishRiverLyrics,'/api/youtube-analyze':youtubeAnalyze,'/api/mcp/vo-tts':async(req,res)=>{if(!sharedAllowance(req,res))return;await voTtsRoute(req,res)},'/api/vo-gen-status':(_req,res)=>json(res,200,{configured:Boolean(String(readSharedKeys().gemini||CFG.geminiKey||'').trim())})};
@@ -1421,6 +1423,7 @@ const server = http.createServer(async (req, res) => {
     if (route === '/api/admin/provider-keys') return await adminProviderKeys(req,res);
     if (req.method === 'POST' && route === '/api/youtube-analyze') return await gate(youtubeAnalyze)(req,res);
     if (req.method === 'POST' && route === '/api/river-generate') return await gate(generateRiverLyrics)(req,res);
+    if ((req.method==='GET'||req.method==='HEAD') && route==='/api/public/mcp-cover-file') return await coverStorage.serve(req,res,url);
     if (req.method === 'POST' && route === '/api/public/song-upload') return await gate((req, res) => uploadSongAudio(req, res, url))(req, res);
     if ((req.method === 'GET' || req.method === 'HEAD') && route === '/api/public/song-file') return await getSongAudio(req, res, url);
     if (route === '/api/public/quran') return await quranRoute(req, res, url);
